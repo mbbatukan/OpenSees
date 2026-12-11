@@ -1,0 +1,376 @@
+name: CMake Build (macOS)
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  build-mac-intel-openseespy:
+    name: Build macOS 15 Intel OpenSeesPy + OpenMPI + MUMPS
+    runs-on: macos-15-intel
+    timeout-minutes: 240
+    steps:
+      - name: Checkout OpenSees Source Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Prepare /opt/local Permissions for Cache Restore
+        run: |
+          sudo mkdir -p /opt/local
+          sudo chown -R "$(id -u):$(id -g)" /opt/local
+
+      - name: Restore MacPorts /opt/local Cache
+        id: macports-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: /opt/local
+          key: macports-sequoia-x86_64-py314-gcc15-openmpi-mumps-metis-${{ hashFiles('.github/workflows/*.yml') }}
+          restore-keys: |
+            macports-sequoia-x86_64-py314-gcc15-openmpi-mumps-metis-
+            macports-sequoia-x86_64-py314-gcc15-openmpi-mumps-
+
+      - name: Install and Configure MacPorts on macOS 15 Sequoia
+        run: |
+          echo "/opt/local/bin:/opt/local/sbin" >> "$GITHUB_PATH"
+          export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+          echo "CPU cores: $(sysctl -n hw.ncpu)"
+
+          if [ ! -x /opt/local/bin/port ]; then
+            MACPORTS_PKG="MacPorts-2.12.7-15-Sequoia.pkg"
+            curl -fsSLO "https://github.com/macports/macports-base/releases/download/v2.12.7/${MACPORTS_PKG}"
+            sudo installer -pkg "${MACPORTS_PKG}" -target /
+            rm -f "${MACPORTS_PKG}"
+          fi
+
+          if dscl . -read /Users/macports >/dev/null 2>&1; then
+            MP_USER="macports"
+            sudo mkdir -p /opt/local/var/macports/home/Library/Preferences
+            sudo chown -R macports:wheel /opt/local/var/macports
+          else
+            MP_USER="root"
+          fi
+
+          sudo chown root:wheel /opt/local
+          if [ -f /opt/local/etc/macports/macports.conf ]; then
+            sudo sh -c "
+              if grep -q '^[[:space:]]*macportsuser' /opt/local/etc/macports/macports.conf; then
+                sed -i '' \"s/^[[:space:]]*macportsuser.*/macportsuser ${MP_USER}/\" /opt/local/etc/macports/macports.conf
+              else
+                echo \"macportsuser ${MP_USER}\" >> /opt/local/etc/macports/macports.conf
+              fi
+              grep -q '^buildmakejobs' /opt/local/etc/macports/macports.conf && sed -i '' 's/^buildmakejobs.*/buildmakejobs 0/' /opt/local/etc/macports/macports.conf || echo 'buildmakejobs 0' >> /opt/local/etc/macports/macports.conf
+            "
+          fi
+          grep -E "^(macportsuser|buildmakejobs)" /opt/local/etc/macports/macports.conf || true
+
+          if [ "${{ steps.macports-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo port -v selfupdate
+          fi
+
+      - name: Install MacPorts Dependencies in a Loop
+        if: steps.macports-cache.outputs.cache-hit != 'true'
+        run: |
+          export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+
+          PORTS=(
+            "python314"
+            "py314-pip"
+            "gcc15"
+            "openmpi-gcc15"
+            "cmake"
+            "zlib"
+            "tcl"
+            "eigen3"
+            "metis"
+            "hdf5 +openmpi -mpich +gfortran"
+            "scalapack +openmpi -mpich +gfortran +openblas"
+            "mumps +openmpi -mpich +gfortran +openblas"
+          )
+
+          for pkg in "${PORTS[@]}"; do
+            echo "=== Installing port: ${pkg} ==="
+            # shellcheck disable=SC2086
+            sudo port -N install ${pkg}
+          done
+
+      - name: Select Default MacPorts Tools and Verify Versions
+        id: select-tools
+        run: |
+          export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+          sudo port select --set python python314 || true
+          sudo port select --set pip pip314 || true
+          sudo port select --set mpi openmpi-gcc15-fortran || true
+          sudo port select --set gcc mp-gcc15 || true
+
+          which python3
+          python3 --version
+          gfortran --version
+          mpif90 --version
+          cmake --version
+          ls -la /opt/local/lib/*mumps* /opt/local/lib/*scalapack* /opt/local/lib/*metis* /opt/local/lib/*openblas* 2>/dev/null || true
+
+      - name: Save MacPorts /opt/local Cache After Port Setup
+        if: >
+          !cancelled() &&
+          steps.select-tools.outcome == 'success' &&
+          steps.macports-cache.outcome == 'failure'
+        uses: actions/cache/save@v6
+        with:
+          path: /opt/local
+          key: macports-sequoia-x86_64-py314-gcc15-openmpi-mumps-metis-${{ hashFiles('.github/workflows/*.yml') }}
+
+      - name: Build Private MUMPS Library
+        run: |
+          set -euo pipefail
+          export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+          export FC="/opt/local/bin/gfortran-mp-15"
+
+          MUMPS_SRC="${RUNNER_TEMP}/mumps-src"
+          MUMPS_BUILD="${RUNNER_TEMP}/mumps-build"
+          MUMPS_INSTALL="${RUNNER_TEMP}/mumps-install"
+
+          rm -rf "${MUMPS_SRC}" "${MUMPS_BUILD}" "${MUMPS_INSTALL}"
+          git clone --depth 1 https://github.com/OpenSees/mumps.git "${MUMPS_SRC}"
+
+          FC="${FC}" cmake -S "${MUMPS_SRC}" -B "${MUMPS_BUILD}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="15.0" \
+            -DCMAKE_Fortran_COMPILER="${FC}" \
+            -DCMAKE_PREFIX_PATH="/opt/local" \
+            -DBLA_VENDOR=OpenBLAS \
+            -Darith=d \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_INSTALL_PREFIX="${MUMPS_INSTALL}"
+
+          cmake --build "${MUMPS_BUILD}" --parallel
+          cmake --install "${MUMPS_BUILD}"
+          ls -la "${MUMPS_INSTALL}/lib"
+
+      - name: Build OpenSeesPy Interpreter
+        run: |
+          set -euo pipefail
+
+          export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+          export CC="/usr/bin/clang"
+          export CXX="/usr/bin/clang++"
+          export FC="/opt/local/bin/gfortran-mp-15"
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          export LDFLAGS="-L/opt/local/lib/gcc15 -L/opt/local/lib"
+          export CPPFLAGS="-I/opt/local/include -I/opt/local/include/eigen3"
+
+          MUMPS_INSTALL="${RUNNER_TEMP}/mumps-install"
+
+          rm -rf build/Release
+
+          PY_EXE="$(command -v python3.14 || command -v python3)"
+          PY_INC="$("${PY_EXE}" -c 'import sysconfig; print(sysconfig.get_path("include"))')"
+          PY_FW_ROOT="/opt/local/Library/Frameworks/Python.framework/Versions/3.14"
+
+          echo "PY_EXE=${PY_EXE}"
+          echo "PY_INC=${PY_INC}"
+          ls -la "${PY_INC}/Python.h" "${PY_FW_ROOT}/Python" 2>/dev/null || true
+
+          MACOS_MAJOR="$(sw_vers -productVersion | cut -d. -f1).0"
+
+          cmake -S . -B build/Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_MAJOR}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="/usr/bin/clang" \
+            -DCMAKE_CXX_COMPILER="/usr/bin/clang++" \
+            -DCMAKE_Fortran_COMPILER="/opt/local/bin/gfortran-mp-15" \
+            -DCMAKE_INSTALL_PREFIX="$HOME/bin" \
+            -DCMAKE_PREFIX_PATH="${MUMPS_INSTALL};/opt/local;${PY_FW_ROOT}" \
+            -DCMAKE_IGNORE_PATH="/usr/local/opt/python@3.14;/usr/local/Frameworks/Python.framework" \
+            -DPython_ROOT_DIR="${PY_FW_ROOT}" \
+            -DPython_EXECUTABLE="${PY_EXE}" \
+            -DPython_INCLUDE_DIR="${PY_INC}" \
+            -DPython_FIND_FRAMEWORK=LAST \
+            -DPython3_ROOT_DIR="${PY_FW_ROOT}" \
+            -DPython3_EXECUTABLE="${PY_EXE}" \
+            -DPython3_INCLUDE_DIR="${PY_INC}" \
+            -DPython3_FIND_FRAMEWORK=LAST \
+            -DBLAS_LIBRARIES="/opt/local/lib/libopenblas.dylib" \
+            -DLAPACK_LIBRARIES="/opt/local/lib/libopenblas.dylib" \
+            -DSCALAPACK_LIBRARIES="/opt/local/lib/libscalapack.dylib" \
+            -DNOT_USING_CONAN=ON \
+            -DOPS_FINAL_TARGET=OpenSeesPy \
+            -DMUMPS_DIR="${MUMPS_INSTALL}/lib"
+
+          python3 - <<'EOF'
+          from pathlib import Path
+          import re
+
+          for rel in [
+              "build/Release/CMakeFiles/OpenSeesPy.dir/link.txt",
+              "build/Release/CMakeFiles/OpenSeesPy.dir/build.make",
+          ]:
+              p = Path(rel)
+              if p.exists():
+                  text = p.read_text()
+                  cleaned = re.sub(
+                      r'(?:-Wl,)?/opt/local/Library/Frameworks/Python\.framework/Versions/3\.14(?:/lib/libpython3\.14\.dylib|/Python|\S*Python\S*)',
+                      "",
+                      text,
+                  )
+                  p.write_text(cleaned)
+          EOF
+
+          grep -rn "Python3::\|Python::\|Python_LIBRARIES\|Frameworks/Python\.framework" SRC/ cmake/ || true
+          grep -rnE "Python\.framework/Versions/3\.14(?:/lib/libpython3\.14\.dylib|/Python)" \
+            build/Release/CMakeFiles/OpenSeesPy.dir/link.txt \
+            build/Release/CMakeFiles/OpenSeesPy.dir/build.make 2>/dev/null || echo "OK: No MacPorts Python library/framework in OpenSeesPy link files"
+
+          cmake --build build/Release --target OpenSeesPy -j4
+          mv -f ./build/Release/OpenSeesPy.dylib ./build/Release/opensees.so
+
+      - name: Bundle Dependencies
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          DATE_TAG="$(date +%Y_%m_%d)"
+          PKG_NAME="OpenSeesPy_Mac_Intel_Openmpi_py314_${DATE_TAG}"
+          STAGE_DIR="${PKG_NAME}"
+          MUMPS_INSTALL="${RUNNER_TEMP}/mumps-install"
+
+          rm -rf bundle openseespy-macos-bundle.zip OpenSeesPy_Mac_Intel_Openmpi_py314_*
+          mkdir -p "${STAGE_DIR}/libs"
+
+          if [ -f "./build/Release/opensees.so" ]; then
+            cp -L "./build/Release/opensees.so" "${STAGE_DIR}/opensees.so"
+          elif [ -f "./build/Release/OpenSeesPy.dylib" ]; then
+            cp -L "./build/Release/OpenSeesPy.dylib" "${STAGE_DIR}/opensees.so"
+          else
+            echo "WARNING: Could not find ./build/Release/opensees.so or ./build/Release/OpenSeesPy.dylib"
+            exit 1
+          fi
+
+          chmod u+w "${STAGE_DIR}/opensees.so"
+          install_name_tool -id "@loader_path/opensees.so" "${STAGE_DIR}/opensees.so" || true
+          install_name_tool -add_rpath "@loader_path/libs" "${STAGE_DIR}/opensees.so" 2>/dev/null || true
+
+          while IFS= read -r dep; do
+            if [ "$dep" = "@rpath/OpenSeesPy.dylib" ]; then
+              install_name_tool -change "$dep" "@loader_path/opensees.so" "${STAGE_DIR}/opensees.so" || true
+            fi
+          done < <(otool -L "${STAGE_DIR}/opensees.so" | awk 'NR>1 {print $1}')
+
+          for mlib in "${MUMPS_INSTALL}/lib"/*.dylib; do
+            [ -e "$mlib" ] || continue
+            mbase="$(basename "$mlib")"
+            cp -L "$mlib" "${STAGE_DIR}/libs/$mbase"
+            chmod u+w "${STAGE_DIR}/libs/$mbase"
+            install_name_tool -id "@loader_path/$mbase" "${STAGE_DIR}/libs/$mbase" 2>/dev/null || true
+          done
+
+          for lib in libgfortran.5.dylib libgcc_s.1.1.dylib libquadmath.0.dylib; do
+            if [ ! -e "${STAGE_DIR}/libs/$lib" ]; then
+              src="$(gfortran --print-file-name="$lib" 2>/dev/null || true)"
+              if [ -z "$src" ] || [ "$src" = "$lib" ] || [ ! -f "$src" ]; then
+                [ -f "/opt/local/lib/libgcc/$lib" ] && src="/opt/local/lib/libgcc/$lib"
+              fi
+              if [ -n "$src" ] && [ -f "$src" ]; then
+                cp -L "$src" "${STAGE_DIR}/libs/$lib"
+                chmod u+w "${STAGE_DIR}/libs/$lib"
+                install_name_tool -id "@loader_path/$lib" "${STAGE_DIR}/libs/$lib" 2>/dev/null || true
+              fi
+            fi
+          done
+
+          while true; do
+            ADDED=0
+            TARGETS=("${STAGE_DIR}/opensees.so")
+            for f in "${STAGE_DIR}"/libs/*.dylib; do
+              TARGETS+=("$f")
+            done
+
+            for bin in "${TARGETS[@]}"; do
+              chmod u+w "$bin"
+              while IFS= read -r dep; do
+                case "$dep" in
+                  *Python.framework*|*libpython3.14*)
+                    echo "Skipping Python runtime dep on $bin: $dep" >&2
+                    ;;
+                  /opt/local/*.dylib|"${MUMPS_INSTALL}"/*.dylib)
+                    base="$(basename "$dep")"
+                    if [ ! -e "${STAGE_DIR}/libs/$base" ]; then
+                      cp -L "$dep" "${STAGE_DIR}/libs/$base"
+                      chmod u+w "${STAGE_DIR}/libs/$base"
+                      install_name_tool -id "@loader_path/$base" "${STAGE_DIR}/libs/$base" 2>/dev/null || true
+                      ADDED=1
+                    fi
+                    if [ "$bin" = "${STAGE_DIR}/opensees.so" ]; then
+                      install_name_tool -change "$dep" "@loader_path/libs/$base" "$bin" 2>/dev/null || true
+                    else
+                      install_name_tool -change "$dep" "@loader_path/$base" "$bin" 2>/dev/null || true
+                    fi
+                    ;;
+                esac
+              done < <(otool -L "$bin" | awk 'NR>1 {print $1}')
+            done
+
+            [ "$ADDED" -eq 0 ] && break
+          done
+
+          for dylib in "${STAGE_DIR}"/libs/*.dylib; do
+            chmod u+w "$dylib"
+            self_base="$(basename "$dylib")"
+            install_name_tool -id "@loader_path/$self_base" "$dylib" 2>/dev/null || true
+            install_name_tool -add_rpath "@loader_path" "$dylib" 2>/dev/null || true
+            while IFS= read -r dep; do
+              dep_base="$(basename "$dep")"
+              if [ -e "${STAGE_DIR}/libs/$dep_base" ]; then
+                install_name_tool -change "$dep" "@loader_path/$dep_base" "$dylib" 2>/dev/null || true
+              fi
+            done < <(otool -L "$dylib" | awk 'NR>1 {print $1}')
+          done
+
+          codesign --force --sign - "${STAGE_DIR}"/libs/*.dylib "${STAGE_DIR}/opensees.so"
+
+          echo "=== Python check on ${STAGE_DIR}/opensees.so ==="
+          otool -L "${STAGE_DIR}/opensees.so" | grep -i python || echo "OK: No Python runtime linked into opensees.so"
+
+          echo "=== Unrewritten path check ==="
+          otool -L "${STAGE_DIR}/opensees.so" "${STAGE_DIR}"/libs/*.dylib | grep -E "/opt/local|/Users/runner" || echo "OK: No unrewritten /opt/local or /Users/runner paths"
+
+          echo "PKG_NAME=${PKG_NAME}" >> "${GITHUB_ENV}"
+
+      - name: Upload OpenSeesPy Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PKG_NAME }}
+          path: ./${{ env.PKG_NAME }}
+          include-hidden-files: false
+
+      - name: Upload Full Cloned Repo and Build Directory
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PKG_NAME }}-full-repo-build
+          path: |
+            .
+            !${{ env.PKG_NAME }}
+            !${{ env.PKG_NAME }}/**
+          include-hidden-files: true
+
+      - name: Verify OpenSeesPy
+        run: |
+          set -euo pipefail
+          export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+          export PYTHONPATH="$PWD/${PKG_NAME}"
+
+          PY_BIN="/opt/local/bin/python3.14"
+          MPI_BIN="/opt/local/bin/mpiexec"
+
+          which -a python3 python3.14 mpiexec || true
+          "$PY_BIN" -c "import sys; print('executable:', sys.executable); print('version:', sys.version); print('path:', sys.path)"
+          "$PY_BIN" -c "import opensees; print('Loaded opensees from:', opensees.__file__)"
+
+          if [ -x "$MPI_BIN" ]; then
+            "$MPI_BIN" -np 1 "$PY_BIN" ./EXAMPLES/ExamplePython/example_mpi_paralleltruss_explicit.py
+          else
+            "$PY_BIN" ./EXAMPLES/ExamplePython/example_variable_analysis.py
+          fi

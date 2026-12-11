@@ -53,27 +53,36 @@ find_package(MPI)
 if ("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang")
  MESSAGE("STATUS" "COMPILER: Clang (macOS Configuration)")
 
- set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0")
- set(BUILD_SHARED_LIBS OFF)
+ set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0")
 
- # 1. Ask gfortran for the absolute path to the static (.a) files
- execute_process(COMMAND ${CMAKE_Fortran_COMPILER} --print-file-name=libgfortran.a OUTPUT_VARIABLE GF_STATIC OUTPUT_STRIP_TRAILING_WHITESPACE)
- execute_process(COMMAND ${CMAKE_Fortran_COMPILER} --print-file-name=libquadmath.a OUTPUT_VARIABLE QM_STATIC OUTPUT_STRIP_TRAILING_WHITESPACE)
- execute_process(COMMAND ${CMAKE_Fortran_COMPILER} --print-file-name=libgcc.a OUTPUT_VARIABLE GCC_STATIC OUTPUT_STRIP_TRAILING_WHITESPACE)
+ # 1. Ask gfortran for the absolute path to the shared (.dylib) runtime files
+ execute_process(COMMAND gfortran --print-file-name=libgfortran.5.dylib OUTPUT_VARIABLE GF_SHARED OUTPUT_STRIP_TRAILING_WHITESPACE)
+ execute_process(COMMAND gfortran --print-file-name=libquadmath.0.dylib OUTPUT_VARIABLE QM_SHARED OUTPUT_STRIP_TRAILING_WHITESPACE)
+ execute_process(COMMAND gfortran --print-file-name=libgcc_s.1.1.dylib OUTPUT_VARIABLE GCC_SHARED OUTPUT_STRIP_TRAILING_WHITESPACE)
 
- # 2. CLEAR THE IMPLICIT DYNAMIC FLAGS
- # This prevents CMake from adding '-lgfortran -lquadmath' to the end of the command
+ # Fallback to MacPorts libgcc if --print-file-name does not return an existing path
+ if (NOT EXISTS "${GF_SHARED}" AND EXISTS "/opt/local/lib/libgcc/libgfortran.5.dylib")
+  set(GF_SHARED "/opt/local/lib/libgcc/libgfortran.5.dylib")
+ endif()
+ if (NOT EXISTS "${QM_SHARED}" AND EXISTS "/opt/local/lib/libgcc/libquadmath.0.dylib")
+  set(QM_SHARED "/opt/local/lib/libgcc/libquadmath.0.dylib")
+ endif()
+ if (NOT EXISTS "${GCC_SHARED}" AND EXISTS "/opt/local/lib/libgcc/libgcc_s.1.1.dylib")
+  set(GCC_SHARED "/opt/local/lib/libgcc/libgcc_s.1.1.dylib")
+ endif()
+
+ # 2. CLEAR THE IMPLICIT DYNAMIC FLAGS & SET MACOS LINKER FLAGS
  set(CMAKE_Fortran_IMPLICIT_LINK_LIBRARIES "")
+ set(CMAKE_Fortran_IMPLICIT_LINK_DIRECTORIES "")
+ set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-rpath,@loader_path/libs -Wl,-headerpad_max_install_names -Wl,-undefined,dynamic_lookup")
+ set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-rpath,@loader_path/libs -Wl,-headerpad_max_install_names -Wl,-undefined,dynamic_lookup")
 
- # 3. Force the linker to use these specific archive files
- # link_libraries applies to all targets created after this line
- link_libraries("${GF_STATIC}" "${QM_STATIC}" "${GCC_STATIC}")
-    
- # Optional: ensure we search for static libs first for other dependencies
- set(CMAKE_FIND_LIBRARY_SUFFIXES ".a;.dylib")
- # set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
- set(BUILD_SHARED_LIBS OFF)
- # set(CMAKE_EXE_LINKER_FLAGS "-static")
+ # 3. Link against the shared runtime libraries so OpenSeesPy, MUMPS, ScaLAPACK, and OpenBLAS share one runtime
+ if (EXISTS "${GF_SHARED}" AND EXISTS "${QM_SHARED}" AND EXISTS "${GCC_SHARED}")
+  link_libraries("${GF_SHARED}" "${QM_SHARED}" "${GCC_SHARED}")
+ else()
+  message(WARNING "Could not locate all shared GCC/Fortran runtime libraries: GF=${GF_SHARED}, QM=${QM_SHARED}, GCC=${GCC_SHARED}")
+ endif()
 
 elseif ("${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU")
 
@@ -83,25 +92,6 @@ elseif ("${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU")
  add_compile_options(-fPIC)
  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
  set(CMAKE_EXE_LINKER_FLAGS "-static-libgcc -static-libstdc++")
- set(CMAKE_SHARED_LINKER_FLAGS "-static-libgcc -static-libstdc++")
-
- # Executables: link the Fortran runtime statically (as on macOS) so users don't need libgfortran5.
- # libgfortran.a from gcc-toolset is not -fPIC, so it can't go into OpenSeesPy.so; shared libs keep
- # the dynamic runtime. Trick: GNU ld resolves -lgfortran from the first -L dir holding a match, so
- # executables get an -L dir containing only the .a archives (the implicit -lgfortran stays at the
- # end of the link line, where static archive order needs it).
- execute_process(COMMAND ${CMAKE_Fortran_COMPILER} -print-file-name=libgfortran.a OUTPUT_VARIABLE GF_STATIC OUTPUT_STRIP_TRAILING_WHITESPACE)
- execute_process(COMMAND ${CMAKE_Fortran_COMPILER} -print-file-name=libquadmath.a OUTPUT_VARIABLE QM_STATIC OUTPUT_STRIP_TRAILING_WHITESPACE)
- if (IS_ABSOLUTE "${GF_STATIC}" AND EXISTS "${GF_STATIC}")
-   set(OPS_STATIC_FORTRAN_DIR "${CMAKE_BINARY_DIR}/static_fortran")
-   file(MAKE_DIRECTORY "${OPS_STATIC_FORTRAN_DIR}")
-   file(COPY "${GF_STATIC}" DESTINATION "${OPS_STATIC_FORTRAN_DIR}")
-   if (IS_ABSOLUTE "${QM_STATIC}" AND EXISTS "${QM_STATIC}")
-     file(COPY "${QM_STATIC}" DESTINATION "${OPS_STATIC_FORTRAN_DIR}")
-   endif()
-   string(APPEND CMAKE_EXE_LINKER_FLAGS " -L${OPS_STATIC_FORTRAN_DIR}")
-   message(STATUS "Fortran runtime linked statically into executables: ${GF_STATIC}")
- endif()
  MESSAGE("COMPILER: GNU")
 
 elseif ("${CMAKE_CXX_COMPILER_ID}" MATCHES "Intel")
@@ -195,14 +185,6 @@ if(TARGET Eigen3::Eigen)
     get_target_property(EIGEN_INC Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
     include_directories(${EIGEN_INC})
 endif()
- 
-#if(Eigen3_FOUND)
-#$   message(STATUS "OPS >>> FOUND EIGEN at ${Eigen3_INCLUDE_DIR}")  
-#   include_directories(${Eigen3_INCLUDE_DIR})
-#   add_compile_definitions(_EIGEN3)
-#else()
-#   message(STATUS "OPS >>> Could not find Eigen3")
-#endif()
 
 
 #
@@ -283,26 +265,10 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_FORTRAN_STANDARD 08)
 
 set(CMAKE_CXX_ARCHIVE_CREATE "<CMAKE_AR> cqls <TARGET> <LINK_FLAGS> <OBJECTS>")
-#add_compile_options(-g)
-
-# Warnings
-#opensees_add_cxx_flag(
-#    GNU  -Wall
-#    MSVC /W0
-#)
-
-# Floating-point
-#opensees_add_cxx_flag(
-#    GNU  -ffloat-store
-#    MSVC /fp:precise
-#)
 
 #----------------------------------------------------------------
 # Global Includes
 #----------------------------------------------------------------
-# include paths to main abstract classes
-
-# NOTE BeamIntegration and MatrixUtil need to be removed from element/forceBEamColumn
 
 include_directories(
   ${OPS_SRC_DIR}
@@ -365,6 +331,7 @@ file(GLOB_RECURSE ops_include_files CONFIGURE_DEPENDS
     ${OPS_SRC_DIR}/*.h
     ${OPS_BUNDLED_DIR}/*.h
 )
+list(FILTER ops_include_files EXCLUDE REGEX ".*/OTHER/(METIS|MUMPS)/.*")
 set(OPS_INCLUDE_DIRS "")
 foreach(filepath ${ops_include_files})
     get_filename_component(dir_path ${filepath} PATH)
@@ -374,6 +341,44 @@ list(REMOVE_DUPLICATES OPS_INCLUDE_DIRS)
 
 include_directories(${OPS_INCLUDE_DIRS})
 # end TODO
+
+# Update the OpenSeesPy version
+set(_pywrapper_file "${CMAKE_SOURCE_DIR}/SRC/interpreter/PythonWrapper.cpp")
+if(EXISTS "${_pywrapper_file}")
+  string(TIMESTAMP _ops_today "%Y.%m.%d")
+
+  set(_ops_git_hash "unknown")
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+      OUTPUT_VARIABLE _git_out
+      RESULT_VARIABLE _git_res
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(_git_res EQUAL 0 AND NOT "${_git_out}" STREQUAL "")
+      set(_ops_git_hash "${_git_out}")
+    endif()
+  endif()
+
+  set(_ops_pyversion "${_ops_today}-${_ops_git_hash}")
+  file(READ "${_pywrapper_file}" _pywrapper_content)
+  string(REGEX REPLACE
+    "(#define[ \t]+OPS_PYVERSION[ \t]+\")[^\"]*(\")"
+    "\\1${_ops_pyversion}\\2"
+    _pywrapper_updated
+    "${_pywrapper_content}"
+  )
+
+  if(NOT "${_pywrapper_updated}" STREQUAL "${_pywrapper_content}")
+    file(WRITE "${_pywrapper_file}" "${_pywrapper_updated}")
+    message(STATUS "[OPS-VERSION] Updated OPS_PYVERSION to \"${_ops_pyversion}\" in SRC/interpreter/PythonWrapper.cpp")
+  else()
+    message(STATUS "[OPS-VERSION] OPS_PYVERSION already \"${_ops_pyversion}\" (or pattern not matched)")
+  endif()
+endif()
 
 # ##############################################################
 #
@@ -401,8 +406,6 @@ add_subdirectory("${PROJECT_SOURCE_DIR}/OTHER/tetgen1.4.3")
 set (TETGEN_LIBRARIES tet)
 add_subdirectory("${PROJECT_SOURCE_DIR}/OTHER/Triangle")
 set (TRIANGLE_LIBRARIES triangle)
-# add_subdirectory("${PROJECT_SOURCE_DIR}/OTHER/eigenAPI")
-# set (EIGENAPI_LIBRARIES EIGENAPI)
 
 
 if (NOT DEFINED LAPACK_LIBRARIES)
@@ -412,7 +415,7 @@ else()
 endif()
 
 if (NOT DEFINED Python_LIBRARIES)
-   find_package(Python COMPONENTS Interpreter Development)
+   find_package(Python COMPONENTS Interpreter Development.Module)
 else()
    set (PYTHON_FOUND TRUE CACHE BOOL "providing own python lib")
 endif()
@@ -427,9 +430,6 @@ endif()
 find_package(MPI)
 find_package(MKL)
 
-#set (LAPACK_FOUND FALSE)
-#set (BLAS_FOUND FALSE)
-
 if(LAPACK_FOUND)
   message(STATUS "LAPACK was found.")
   message(STATUS "LAPACK_LINKER_FLAGS = ${LAPACK_LINKER_FLAGS}")
@@ -442,14 +442,16 @@ endif()
 
 if(PYTHON_FOUND)
   message("Python_FOUND:${Python_FOUND}")
-  #message("Python_VERSION:${Python_VERSION}")
-  #message("Python_Development_FOUND:${Python_Development_FOUND}")
   message("Python_LIBRARIES:${Python_LIBRARIES}")
   message("Python_INCLUDES:${Python_INCLUDE_DIRS}")
 else()
   message(STATUS "PYTHON NOT FOUND")
 endif()
 
+set(_USE_EXTERNAL_METIS FALSE)
+if(DEFINED ENV{EBROOTMETIS} OR (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND EXISTS "/opt/local/include/metis.h"))
+  set(_USE_EXTERNAL_METIS TRUE)
+endif()
 
 if(MPI_FOUND)
   message(STATUS "MPI was found.")
@@ -467,33 +469,28 @@ if(MPI_FOUND)
   else()
     include_directories(SYSTEM ${MPI_C_INCLUDE_DIRS})
   endif()
-  #add_subdirectory("${PROJECT_SOURCE_DIR}/OTHER/MUMPS_5.4.1")
-  #if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
+
   if (NOT DEFINED MUMPS_DIR)
-  #    include(ExternalProject)
-  #    ExternalProject_Add(mumps
-  #       GIT_REPOSITORY    https://github.com/scivision/mumps.git
-  #       GIT_TAG           v5.5.1.5
-  #       SOURCE_DIR        "${CMAKE_BINARY_DIR}/mumps-src"
-  #       BINARY_DIR        "${CMAKE_BINARY_DIR}"
-  #       INSTALL_COMMAND   ""
-  #     )
-  #
-  #    set (MUMPS_LIBRARIES "${CMAKE_BINARY_DIR}/libdmumps.lib;${CMAKE_BINARY_DIR}/libmumps_common.lib;${CMAKE_BINARY_DIR}/libpord.lib")
      set (MUMPS_FLAG -D_NOMUMPS)
      set (MUMPS_LIBRARIES "")
   else()
      set (MUMPS_FLAG -D_MUMPS)
+
      if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
        set (MUMPS_LIBRARIES "${MUMPS_DIR}/dmumps.lib;${MUMPS_DIR}/mumps_common.lib;${MUMPS_DIR}/pord.lib")
+     elseif(EXISTS "${MUMPS_DIR}/libdmumps.so" AND EXISTS "${MUMPS_DIR}/libmumps_common.so")
+       set (MUMPS_LIBRARIES "${MUMPS_DIR}/libdmumps.so;${MUMPS_DIR}/libmumps_common.so")
+     elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND EXISTS "${MUMPS_DIR}/libdmumps.dylib" AND EXISTS "${MUMPS_DIR}/libmumps_common.dylib")
+       set (MUMPS_LIBRARIES "${MUMPS_DIR}/libdmumps.dylib;${MUMPS_DIR}/libmumps_common.dylib")
      else()
        set (MUMPS_LIBRARIES "${MUMPS_DIR}/libdmumps.a;${MUMPS_DIR}/libmumps_common.a;${MUMPS_DIR}/libpord.a")
      endif()
-
   endif()
 
   add_subdirectory("${PROJECT_SOURCE_DIR}/OTHER/SuperLU_DIST_4.3/SRC")
-  add_subdirectory("${PROJECT_SOURCE_DIR}/OTHER/METIS")
+  if(NOT _USE_EXTERNAL_METIS)
+    add_subdirectory("${PROJECT_SOURCE_DIR}/OTHER/METIS")
+  endif()
 else()
   message(STATUS "MPI was NOT found.")
 endif()
@@ -521,8 +518,6 @@ if(MKL_FOUND)
       message(FATAL_ERROR "MKL libraries not found in expected locations")
     endif()
 
-    # lp64 (32-bit ints) to match MKL_INTERFACE_FULL=intel_lp64 and a default MUMPS build;
-    # ilp64 here makes MUMPS's BLAS/ScaLAPACK calls read garbage arguments and crash
     set (SCALAPACK_LIBRARIES "${MKL_LPATH}/mkl_scalapack_lp64.lib;${MKL_LPATH}/mkl_intel_lp64.lib;${MKL_LPATH}/mkl_sequential.lib;${MKL_LPATH}/mkl_core.lib;${MKL_LPATH}/mkl_blacs_intelmpi_lp64.lib")
   endif()
 
@@ -532,12 +527,6 @@ else()
 endif()
 
 message(STATUS "SCALAPACK_LIBRARIES=${SCALAPACK_LIBRARIES}")
-
-#get_cmake_property(_variableNames VARIABLES)
-#list (SORT _variableNames)
-#foreach (_variableName ${_variableNames})
-#  message(STATUS "${_variableName}=${${_variableName}}")
-#endforeach()
 
 
 
@@ -575,13 +564,11 @@ add_library(OPS_ModelBuilder       OBJECT)
 add_library(OPS_Domain             OBJECT)
 add_library(OPS_SysOfEqn           OBJECT)
 add_library(OPS_SysOfEqnPython     OBJECT)
-#add_library(OPS_SysOfEqnSP        OBJECT)
 add_library(OPS_Analysis           OBJECT)
 add_library(OPS_ConvergenceTest    OBJECT)
 add_library(OPS_Thermal            OBJECT)
 add_library(OPS_Element            OBJECT)
 add_library(OPS_ElementFortran     OBJECT)
-#add_library(OPS_ElementSP         OBJECT)
 add_library(OPS_Material           OBJECT)
 add_library(OPS_MaterialFortran    OBJECT)
 add_library(OPS_Damage             OBJECT)
@@ -692,14 +679,6 @@ target_link_libraries(OpenSeesLIB
 #
 # ########################################################################
 
-# Adding EXCLUDE_FROM_ALL prevents these from being made by default.
-
-#
-# OpenSees Tcl Interpreter
-#
-
-
-
 add_executable(OpenSees EXCLUDE_FROM_ALL
   ${OPS_SRC_DIR}/tcl/tclAppInit.cpp
   ${OPS_SRC_DIR}/tcl/tclMain.cpp
@@ -708,14 +687,9 @@ add_executable(OpenSees EXCLUDE_FROM_ALL
 )
 
 if(TARGET TCL::TCL)
-    # --- CONAN 2 LOGIC ---
     message(STATUS "Conan TCL found at: ${tcl_PACKAGE_FOLDER}")
-    
-    # In Conan 2, the library files are typically in the 'lib' subfolder of the package
     set(CONAN_TCL_LIB_DIR "${tcl_PACKAGE_FOLDER}/lib")
-
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/lib/tcl8.6)
-    
     add_custom_command(
         TARGET OpenSees POST_BUILD
         COMMENT "Copying init.tcl from Conan TCL to binary directory"
@@ -723,17 +697,10 @@ if(TARGET TCL::TCL)
         "${CONAN_TCL_LIB_DIR}/tcl8.6/init.tcl"
         "${CMAKE_CURRENT_BINARY_DIR}/lib/tcl8.6"
     )
-    
-    # Note: You don't usually need target_include_directories here 
-    # because target_link_libraries(OpenSees PRIVATE TCL::TCL) handles it.
-
 else()
-    # --- SYSTEM / NON-CONAN LOGIC ---
     message(STATUS "Using System TCL")
-    
     target_include_directories(OpenSees PUBLIC ${TCL_INCLUDE_PATH})
-
-    file(COPY ${TCL_INCLUDE_PATH}/../lib/tcl8.6  # Adjust path based on your system layout
+    file(COPY ${TCL_INCLUDE_PATH}/../lib/tcl8.6
          DESTINATION ${PROJECT_BINARY_DIR}/lib/tcl8.6
          FILES_MATCHING PATTERN "*.tcl")
 endif()
@@ -754,8 +721,6 @@ target_link_libraries(OpenSees
   Eigen3::Eigen
 )
 
-# OPS_INTERPRETER may reference PythonEvaluator when _PYTHON3 is set; that object
-# is only linked into OpenSeesPy (macOS extension modules resolve at load time).
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND Python_FOUND)
   set_target_properties(OpenSees PROPERTIES LINK_FLAGS "-undefined dynamic_lookup")
 endif()
@@ -765,6 +730,23 @@ endif()
 # OpenSeesSP Tcl Parallel Interpreter
 #
 
+if(OPS_BUILD_PARALLEL)
+if(TARGET OPS_INTERPRETER)
+    target_include_directories(OPS_INTERPRETER PRIVATE ${MPI_CXX_INCLUDE_DIRS})
+    if(DEFINED OPENMPI)
+        target_compile_definitions(OPS_INTERPRETER PRIVATE _PARALLEL_INTERPRETERS ${MUMPS_FLAG} _OPENMPI)
+    else()
+        target_compile_definitions(OPS_INTERPRETER PRIVATE _PARALLEL_INTERPRETERS ${MUMPS_FLAG})
+    endif()
+endif()
+if(TARGET OpenSeesLIB)
+    if(DEFINED OPENMPI)
+        target_compile_definitions(OpenSeesLIB PUBLIC _PARALLEL_INTERPRETERS ${MUMPS_FLAG} _OPENMPI)
+    else()
+        target_compile_definitions(OpenSeesLIB PUBLIC _PARALLEL_INTERPRETERS ${MUMPS_FLAG})
+    endif()
+endif()
+endif()
 
 if(OPS_BUILD_PARALLEL)
 
@@ -790,7 +772,6 @@ if(OPS_BUILD_PARALLEL)
       ${OPS_SRC_DIR}/domain/subdomain/ShadowSubdomain.cpp
     )
 
-
     target_include_directories(OpenSeesSP PRIVATE ${MUMPS_DIR}/_deps/mumps-src/include ${MPI_CXX_INCLUDE_DIRS})
     target_compile_options(OpenSeesSP PRIVATE ${MPI_CXX_COMPILE_FLAGS})
 
@@ -808,7 +789,6 @@ if(OPS_BUILD_PARALLEL)
        OPS_Reliability
        OPS_ReliabilityTcl
        OPS_Recorder
-       METIS
        SUPERLU_DIST
        OPS_Numerics
        ${MUMPS_LIBRARIES}
@@ -822,6 +802,11 @@ if(OPS_BUILD_PARALLEL)
        ${MPI_Fortran_LIBRARIES}
        ${MPI_CXX_LINK_FLAGS}
     )
+    if(NOT _USE_EXTERNAL_METIS)
+        target_link_libraries(OpenSeesSP METIS)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND EXISTS "/opt/local/lib/libmetis.dylib")
+        target_link_libraries(OpenSeesSP "/opt/local/lib/libmetis.dylib")
+    endif()
 
 endif()
 
@@ -852,9 +837,7 @@ if(OPS_BUILD_PARALLEL)
     )
 
     target_include_directories(OpenSeesMP PRIVATE ${MUMPS_DIR}/_deps/mumps-src/include ${MPI_CXX_INCLUDE_DIRS})
-
     target_compile_options(OpenSeesMP PRIVATE ${MPI_CXX_COMPILE_FLAGS})
-
 
     if (DEFINED OPENMPI)
         target_compile_definitions(OpenSeesMP
@@ -870,7 +853,6 @@ if(OPS_BUILD_PARALLEL)
        OPS_Reliability
        OPS_ReliabilityTcl
        OPS_Recorder
-       METIS
        SUPERLU_DIST
        OPS_Numerics
        ${MUMPS_LIBRARIES}
@@ -884,6 +866,11 @@ if(OPS_BUILD_PARALLEL)
        ${MPI_Fortran_LIBRARIES}
        ${MPI_CXX_LINK_FLAGS}
     )
+    if(NOT _USE_EXTERNAL_METIS)
+        target_link_libraries(OpenSeesMP METIS)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND EXISTS "/opt/local/lib/libmetis.dylib")
+        target_link_libraries(OpenSeesMP "/opt/local/lib/libmetis.dylib")
+    endif()
 
 endif()
 
@@ -892,14 +879,56 @@ endif()
 # OpenSeesPy Module
 #
 
-add_library(OpenSeesPy SHARED EXCLUDE_FROM_ALL
+set(OPENSEESPY_SOURCES
     ${OPS_SRC_DIR}/interpreter/PythonModule.cpp
     ${OPS_SRC_DIR}/actor/objectBroker/FEM_ObjectBrokerAllClasses.cpp
+)
+
+if(OPS_BUILD_PARALLEL)
+    list(APPEND OPENSEESPY_SOURCES
+      ${OPS_SRC_DIR}/domain/domain/partitioned/PartitionedDomain.cpp
+      ${OPS_SRC_DIR}/domain/domain/partitioned/PartitionedDomainEleIter.cpp
+      ${OPS_SRC_DIR}/domain/domain/partitioned/PartitionedDomainSubIter.cpp
+      ${OPS_SRC_DIR}/actor/machineBroker/MPI_MachineBroker.cpp
+      ${OPS_SRC_DIR}/actor/channel/MPI_Channel.cpp
+      ${OPS_SRC_DIR}/system_of_eqn/linearSOE/diagonal/MPIDiagonalSOE.cpp
+      ${OPS_SRC_DIR}/system_of_eqn/linearSOE/diagonal/MPIDiagonalSolver.cpp
+      ${OPS_SRC_DIR}/system_of_eqn/linearSOE/mumps/MumpsSOE.cpp
+      ${OPS_SRC_DIR}/system_of_eqn/linearSOE/mumps/MumpsSolver.cpp
+      ${OPS_SRC_DIR}/system_of_eqn/linearSOE/mumps/MumpsParallelSOE.cpp
+      ${OPS_SRC_DIR}/system_of_eqn/linearSOE/mumps/MumpsParallelSolver.cpp
+      ${OPS_SRC_DIR}/domain/subdomain/ActorSubdomain.cpp
+      ${OPS_SRC_DIR}/domain/subdomain/ShadowSubdomain.cpp
+    )
+endif()
+
+add_library(OpenSeesPy SHARED EXCLUDE_FROM_ALL
+    ${OPENSEESPY_SOURCES}
 )
 
 set_target_properties(OpenSeesPy PROPERTIES PREFIX "")
 
 target_include_directories(OpenSeesPy PUBLIC ${Python_INCLUDE_DIRS})
+
+if(OPS_BUILD_PARALLEL)
+    get_filename_component(_mumps_root "${MUMPS_DIR}" DIRECTORY)
+    target_include_directories(OpenSeesPy PRIVATE
+        "${_mumps_root}/include"
+        ${MPI_CXX_INCLUDE_DIRS}
+    )
+    if(DEFINED ENV{EBROOTPARMETIS})
+        target_include_directories(OpenSeesPy PRIVATE "$ENV{EBROOTPARMETIS}/include")
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND EXISTS "/opt/local/include")
+        target_include_directories(OpenSeesPy PRIVATE "/opt/local/include")
+    endif()
+    target_compile_options(OpenSeesPy PRIVATE ${MPI_CXX_COMPILE_FLAGS})
+    if(DEFINED OPENMPI)
+        target_compile_definitions(OpenSeesPy PUBLIC _PARALLEL_INTERPRETERS ${MUMPS_FLAG} _OPENMPI)
+    else()
+        target_compile_definitions(OpenSeesPy PUBLIC _PARALLEL_INTERPRETERS ${MUMPS_FLAG})
+    endif()
+endif()
 
 target_link_libraries(OpenSeesPy
    OpenSeesLIB
@@ -907,11 +936,66 @@ target_link_libraries(OpenSeesPy
    OPS_Reliability
    OPS_Recorder
    OPS_Numerics
-   HDF5::HDF5	
-   ZLIB::ZLIB	
-   Eigen3::Eigen	
-   ${Python_LIBRARIES}
+   HDF5::HDF5
+   ZLIB::ZLIB
+   Eigen3::Eigen
 )
+
+# if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+#   target_link_options(OpenSeesPy PRIVATE -Wl,-undefined,dynamic_lookup)
+#   foreach(_tgt OpenSeesPy OPS_INTERPRETER OPS_SysOfEqnPython)
+#     if(TARGET ${_tgt})
+#       get_target_property(_libs ${_tgt} LINK_LIBRARIES)
+#       if(_libs)
+#         list(FILTER _libs EXCLUDE REGEX "Python\\.framework|^-framework$|^Python$")
+#         set_target_properties(${_tgt} PROPERTIES LINK_LIBRARIES "${_libs}")
+#       endif()
+#     endif()
+#   endforeach()
+# endif()
+
+if(OPS_BUILD_PARALLEL)
+    if(NOT _USE_EXTERNAL_METIS)
+        target_link_libraries(OpenSeesPy METIS)
+    endif()
+    target_link_libraries(OpenSeesPy
+       SUPERLU_DIST
+       ${MUMPS_LIBRARIES}
+       ${SCALAPACK_LIBRARIES}
+       ${MPI_CXX_LIBRARIES}
+       ${MPI_Fortran_LIBRARIES}
+       ${MPI_CXX_LINK_FLAGS}
+    )
+    if(DEFINED ENV{EBROOTPARMETIS})
+        if(EXISTS "$ENV{EBROOTPARMETIS}/lib/libparmetis.so")
+            target_link_libraries(OpenSeesPy "$ENV{EBROOTPARMETIS}/lib/libparmetis.so")
+        endif()
+    endif()
+    if(DEFINED ENV{EBROOTMETIS})
+        if(EXISTS "$ENV{EBROOTMETIS}/lib/libmetis.so")
+            target_link_libraries(OpenSeesPy "$ENV{EBROOTMETIS}/lib/libmetis.so")
+        elseif(EXISTS "$ENV{EBROOTMETIS}/lib/libmetis.a")
+            target_link_libraries(OpenSeesPy "$ENV{EBROOTMETIS}/lib/libmetis.a")
+        endif()
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND EXISTS "/opt/local/lib/libmetis.dylib")
+        target_link_libraries(OpenSeesPy "/opt/local/lib/libmetis.dylib")
+    endif()
+    if(DEFINED ENV{EBROOTSCOTCH})
+        target_link_libraries(OpenSeesPy
+            -Wl,--start-group
+            "$ENV{EBROOTSCOTCH}/lib/libptesmumps.a"
+            "$ENV{EBROOTSCOTCH}/lib/libesmumps.a"
+            "$ENV{EBROOTSCOTCH}/lib/libptscotch.a"
+            "$ENV{EBROOTSCOTCH}/lib/libscotch.a"
+            "$ENV{EBROOTSCOTCH}/lib/libptscotcherr.a"
+            "$ENV{EBROOTSCOTCH}/lib/libscotcherr.a"
+            "$ENV{EBROOTSCOTCH}/lib/libptscotcherrexit.a"
+            "$ENV{EBROOTSCOTCH}/lib/libscotcherrexit.a"
+            -Wl,--end-group
+        )
+    endif()
+endif()
 
 
 #
@@ -925,7 +1009,6 @@ if (TCL_INIT_FILE)
    )
 endif()
 
-# python module must be named opensees.pyd on Windows, opensees.so elsewhere
 if (WIN32)
   set(OPS_PYTHON_MODULE_NAME opensees.pyd)
 else()
@@ -941,11 +1024,99 @@ if (OPS_BUILD_PARALLEL)
 endif()
 
 
-# Set selected executable to be built by default
 set_target_properties(${OPS_FINAL_TARGET} PROPERTIES EXCLUDE_FROM_ALL OFF)
 
-# Add sources to targets
 add_subdirectory(${OPS_SRC_DIR})
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  message(STATUS "[OPS-MACOS] Applying Darwin Python link-cleanup and dynamic_lookup")
+
+  if(TARGET OpenSeesPy)
+    target_link_options(OpenSeesPy PRIVATE -Wl,-undefined,dynamic_lookup)
+    message(STATUS "[OPS-MACOS] Added -Wl,-undefined,dynamic_lookup to OpenSeesPy")
+  endif()
+
+  get_property(_all_targets DIRECTORY "${CMAKE_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(_tgt IN LISTS _all_targets)
+    if(TARGET ${_tgt})
+      get_target_property(_imp ${_tgt} IMPORTED)
+      if(_imp AND _tgt MATCHES "^(Python|Python3)::")
+        set_target_properties(${_tgt} PROPERTIES
+          IMPORTED_LOCATION ""
+          IMPORTED_LOCATION_RELEASE ""
+          IMPORTED_LOCATION_DEBUG ""
+          IMPORTED_LOCATION_MINSIZEREL ""
+          IMPORTED_LOCATION_RELWITHDEBINFO ""
+          INTERFACE_LINK_LIBRARIES ""
+        )
+        message(STATUS "[OPS-MACOS] Cleared IMPORTED_LOCATION and INTERFACE_LINK_LIBRARIES on imported target ${_tgt}")
+      endif()
+
+      foreach(_prop LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+        get_target_property(_libs ${_tgt} ${_prop})
+        if(_libs)
+          set(_before_libs "${_libs}")
+          list(FILTER _libs EXCLUDE REGEX "Python\\.framework|libpython3\\.14|^-framework$|^Python$|(Python3?|Python)::|\\$<.*Python.*>")
+          if(NOT "${_libs}" STREQUAL "${_before_libs}")
+            set_target_properties(${_tgt} PROPERTIES ${_prop} "${_libs}")
+            message(STATUS "[OPS-MACOS] Filtered ${_tgt} ${_prop}: removed Python entries")
+          endif()
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  message(STATUS "[PRE-BUILD] Python_FOUND=${Python_FOUND} Python_INCLUDE_DIRS=${Python_INCLUDE_DIRS}")
+  message(STATUS "[PRE-BUILD] MUMPS_DIR=${MUMPS_DIR} MUMPS_LIBRARIES=${MUMPS_LIBRARIES}")
+  message(STATUS "[PRE-BUILD] _USE_EXTERNAL_METIS=${_USE_EXTERNAL_METIS}")
+  if(TARGET OpenSeesPy)
+    get_target_property(_py_libs OpenSeesPy LINK_LIBRARIES)
+    message(STATUS "[PRE-BUILD] OpenSeesPy LINK_LIBRARIES=${_py_libs}")
+  endif()
+  if(TARGET OPS_SysOfEqnPython)
+    get_target_property(_spy_libs OPS_SysOfEqnPython LINK_LIBRARIES)
+    message(STATUS "[PRE-BUILD] OPS_SysOfEqnPython LINK_LIBRARIES=${_spy_libs}")
+  endif()
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  foreach(_tgt OpenSeesPy OPS_SysOfEqnPython Python3::Python Python::Module)
+    if(TARGET ${_tgt})
+      foreach(_prop LINK_LIBRARIES INTERFACE_LINK_LIBRARIES LINK_OPTIONS INTERFACE_LINK_OPTIONS IMPORTED_LOCATION IMPORTED_LOCATION_RELEASE IMPORTED_LIBNAME)
+        get_target_property(_val ${_tgt} ${_prop})
+        if(_val)
+          message(STATUS "[DEBUG-PY] ${_tgt} ${_prop} = ${_val}")
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+endif()
+
+if(OPS_BUILD_PARALLEL)
+    if(DEFINED ENV{EBROOTMETIS} AND TARGET OPS_INTERPRETER)
+        target_include_directories(OPS_INTERPRETER BEFORE PRIVATE "$ENV{EBROOTMETIS}/include")
+    endif()
+    if(DEFINED ENV{EBROOTMUMPS})
+        if(TARGET OPS_INTERPRETER)
+            target_include_directories(OPS_INTERPRETER BEFORE PRIVATE "$ENV{EBROOTMUMPS}/include")
+        endif()
+        if(TARGET OPS_SysOfEqn)
+            target_include_directories(OPS_SysOfEqn BEFORE PRIVATE "$ENV{EBROOTMUMPS}/include")
+        endif()
+        if(TARGET OpenSeesPy)
+            target_include_directories(OpenSeesPy BEFORE PRIVATE "$ENV{EBROOTMUMPS}/include")
+        endif()
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND EXISTS "/opt/local/include")
+        foreach(_tgt IN ITEMS OPS_INTERPRETER OPS_SysOfEqn OpenSeesPy)
+            if(TARGET ${_tgt})
+                target_include_directories(${_tgt} BEFORE PRIVATE "/opt/local/include")
+            endif()
+        endforeach()
+    endif()
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -960,11 +1131,6 @@ endif()
 #
 #==============================================================================
 
-#target_link_libraries(OPS_Numerics     INTERFACE ${OPS_Numlib_List})
-#message("Numlibs: ${OPS_Numlib_List}")
-#target_link_libraries(OPS_Element      PRIVATE ${OPS_Element_List})
-#target_link_libraries(OPS_ObjectBroker PRIVATE ${OPS_Element_List})
-#target_link_libraries(OPS_InterpTcl    PRIVATE ${OPS_Element_List})
 
 
 
@@ -972,9 +1138,6 @@ endif()
 #                            Apply Options
 #
 #==============================================================================
-#----------------------------
-# FMK
-#----------------------------
 if(FMK)
     add_compile_definitions(
         _HAVE_Damage2p
@@ -984,9 +1147,6 @@ if(FMK)
     )
 endif()
 
-#----------------------------
-# Extensions
-#----------------------------
 message("OPS >>> Configuring OpenSees extensions")
 foreach(extension IN LISTS OPS_SysOfEqn_List OPS_Element_List OPS_Extension_List)
     string(TOUPPER "${extension}" ext_flag)
@@ -1001,8 +1161,6 @@ foreach(extension IN LISTS OPS_Exclude_List)
 endforeach()
 
 
-# Renderer
-#----------------------------
 if (${OPS_Use_Graphics_Option} STREQUAL "Base")
   target_link_libraries(${OPS_FINAL_TARGET} OPS_Graphics_Default OPS_Graphics)
 
@@ -1025,17 +1183,8 @@ else()
 endif()
 
 
-# Reliability
-#----------------------------
-#if ("OPS_Reliability" IN_LIST OPS_Extension_List)
-    add_compile_definitions(_RELIABILITY)
-    #target_link_libraries(${OPS_FINAL_TARGET} OPS_Reliability)
-#endif()
+add_compile_definitions(_RELIABILITY)
 
-
-#----------------------------
-# HDF5
-#----------------------------
 
 if(HDF5_FOUND)
    include_directories(${HDF5_INCLUDE_DIR})
@@ -1049,9 +1198,6 @@ else()
    message(STATUS "OPS >>> Could not find HDF5")
 endif()
 
-#----------------------------
-# Eigen3
-#----------------------------
 if(Eigen3_FOUND)
    include_directories(${Eigen3_INCLUDE_DIR})
    add_compile_definitions(_EIGEN3)
