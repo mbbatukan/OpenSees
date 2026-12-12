@@ -1,4 +1,4 @@
-name: CMake Build (macOS)
+name: CMake Build (macOS x86_64)
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-mac-intel-openseespy:
-    name: Build macOS 15 Intel OpenSeesPy + OpenMPI + MUMPS
+    name: Build macOS 15 x86_64 OpenSeesPy + OpenMPI + MUMPS
     runs-on: macos-15-intel
     timeout-minutes: 240
     steps:
@@ -17,6 +17,16 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Clone Upstream OpenSees and Copy Custom CMakeLists.txt
+        run: |
+          set -euo pipefail
+          MY_REPO_DIR="$PWD"
+          SRC_DIR="${RUNNER_TEMP}/opensees-src"
+          rm -rf "${SRC_DIR}"
+          git clone --depth 1 https://github.com/OpenSees/OpenSees.git "${SRC_DIR}"
+          cp -f "${MY_REPO_DIR}/CMakeLists.txt" "${SRC_DIR}/CMakeLists.txt"
+          echo "SRC_DIR=${SRC_DIR}" >> "${GITHUB_ENV}"
 
       - name: Prepare /opt/local Permissions for Cache Restore
         run: |
@@ -162,9 +172,10 @@ jobs:
           export LDFLAGS="-L/opt/local/lib/gcc15 -L/opt/local/lib"
           export CPPFLAGS="-I/opt/local/include -I/opt/local/include/eigen3"
 
+          SRC_DIR="${RUNNER_TEMP}/opensees-src"
           MUMPS_INSTALL="${RUNNER_TEMP}/mumps-install"
 
-          rm -rf build/Release
+          rm -rf "${SRC_DIR}/build/Release"
 
           PY_EXE="$(command -v python3.14 || command -v python3)"
           PY_INC="$("${PY_EXE}" -c 'import sysconfig; print(sysconfig.get_path("include"))')"
@@ -176,7 +187,7 @@ jobs:
 
           MACOS_MAJOR="$(sw_vers -productVersion | cut -d. -f1).0"
 
-          cmake -S . -B build/Release \
+          cmake -S "${SRC_DIR}" -B "${SRC_DIR}/build/Release" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_MAJOR}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="/usr/bin/clang" \
@@ -202,30 +213,30 @@ jobs:
 
           python3 - <<'EOF'
           from pathlib import Path
-          import re
+          import os, re
 
+          base = Path(os.environ["RUNNER_TEMP"]) / "opensees-src" / "build/Release/CMakeFiles/OpenSeesPy.dir"
           for rel in [
-              "build/Release/CMakeFiles/OpenSeesPy.dir/link.txt",
-              "build/Release/CMakeFiles/OpenSeesPy.dir/build.make",
+              base / "link.txt",
+              base / "build.make",
           ]:
-              p = Path(rel)
-              if p.exists():
-                  text = p.read_text()
+              if rel.exists():
+                  text = rel.read_text()
                   cleaned = re.sub(
                       r'(?:-Wl,)?/opt/local/Library/Frameworks/Python\.framework/Versions/3\.14(?:/lib/libpython3\.14\.dylib|/Python|\S*Python\S*)',
                       "",
                       text,
                   )
-                  p.write_text(cleaned)
+                  rel.write_text(cleaned)
           EOF
 
-          grep -rn "Python3::\|Python::\|Python_LIBRARIES\|Frameworks/Python\.framework" SRC/ cmake/ || true
+          grep -rn "Python3::\|Python::\|Python_LIBRARIES\|Frameworks/Python\.framework" "${SRC_DIR}/SRC/" "${SRC_DIR}/cmake/" || true
           grep -rnE "Python\.framework/Versions/3\.14(?:/lib/libpython3\.14\.dylib|/Python)" \
-            build/Release/CMakeFiles/OpenSeesPy.dir/link.txt \
-            build/Release/CMakeFiles/OpenSeesPy.dir/build.make 2>/dev/null || echo "OK: No MacPorts Python library/framework in OpenSeesPy link files"
+            "${SRC_DIR}/build/Release/CMakeFiles/OpenSeesPy.dir/link.txt" \
+            "${SRC_DIR}/build/Release/CMakeFiles/OpenSeesPy.dir/build.make" 2>/dev/null || echo "OK: No MacPorts Python library/framework in OpenSeesPy link files"
 
-          cmake --build build/Release --target OpenSeesPy -j4
-          mv -f ./build/Release/OpenSeesPy.dylib ./build/Release/opensees.so
+          cmake --build "${SRC_DIR}/build/Release" --target OpenSeesPy -j4
+          mv -f "${SRC_DIR}/build/Release/OpenSeesPy.dylib" "${SRC_DIR}/build/Release/opensees.so"
 
       - name: Bundle Dependencies
         run: |
@@ -235,17 +246,18 @@ jobs:
           DATE_TAG="$(date +%Y_%m_%d)"
           PKG_NAME="OpenSeesPy_Mac_Intel_Openmpi_py314_${DATE_TAG}"
           STAGE_DIR="${PKG_NAME}"
+          BUILD_DIR="${RUNNER_TEMP}/opensees-src/build/Release"
           MUMPS_INSTALL="${RUNNER_TEMP}/mumps-install"
 
           rm -rf bundle openseespy-macos-bundle.zip OpenSeesPy_Mac_Intel_Openmpi_py314_*
           mkdir -p "${STAGE_DIR}/libs"
 
-          if [ -f "./build/Release/opensees.so" ]; then
-            cp -L "./build/Release/opensees.so" "${STAGE_DIR}/opensees.so"
-          elif [ -f "./build/Release/OpenSeesPy.dylib" ]; then
-            cp -L "./build/Release/OpenSeesPy.dylib" "${STAGE_DIR}/opensees.so"
+          if [ -f "${BUILD_DIR}/opensees.so" ]; then
+            cp -L "${BUILD_DIR}/opensees.so" "${STAGE_DIR}/opensees.so"
+          elif [ -f "${BUILD_DIR}/OpenSeesPy.dylib" ]; then
+            cp -L "${BUILD_DIR}/OpenSeesPy.dylib" "${STAGE_DIR}/opensees.so"
           else
-            echo "WARNING: Could not find ./build/Release/opensees.so or ./build/Release/OpenSeesPy.dylib"
+            echo "WARNING: Could not find ${BUILD_DIR}/opensees.so or ${BUILD_DIR}/OpenSeesPy.dylib"
             exit 1
           fi
 
@@ -362,6 +374,7 @@ jobs:
           export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
           export PYTHONPATH="$PWD/${PKG_NAME}"
 
+          SRC_DIR="${RUNNER_TEMP}/opensees-src"
           PY_BIN="/opt/local/bin/python3.14"
           MPI_BIN="/opt/local/bin/mpiexec"
 
@@ -370,7 +383,7 @@ jobs:
           "$PY_BIN" -c "import opensees; print('Loaded opensees from:', opensees.__file__)"
 
           if [ -x "$MPI_BIN" ]; then
-            "$MPI_BIN" -np 1 "$PY_BIN" ./EXAMPLES/ExamplePython/example_mpi_paralleltruss_explicit.py
+            "$MPI_BIN" -np 1 "$PY_BIN" "${SRC_DIR}/EXAMPLES/ExamplePython/example_mpi_paralleltruss_explicit.py"
           else
-            "$PY_BIN" ./EXAMPLES/ExamplePython/example_variable_analysis.py
+            "$PY_BIN" "${SRC_DIR}/EXAMPLES/ExamplePython/example_variable_analysis.py"
           fi

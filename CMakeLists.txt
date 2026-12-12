@@ -342,41 +342,78 @@ list(REMOVE_DUPLICATES OPS_INCLUDE_DIRS)
 include_directories(${OPS_INCLUDE_DIRS})
 # end TODO
 
-# Update the OpenSeesPy version
+# Update OPS_VERSION and OPS_PYVERSION using the base version from SRC/OPS_Globals.h
+set(_globals_file "${CMAKE_SOURCE_DIR}/SRC/OPS_Globals.h")
 set(_pywrapper_file "${CMAKE_SOURCE_DIR}/SRC/interpreter/PythonWrapper.cpp")
-if(EXISTS "${_pywrapper_file}")
-  string(TIMESTAMP _ops_today "%Y.%m.%d")
 
-  set(_ops_git_hash "unknown")
-  find_package(Git QUIET)
-  if(GIT_FOUND)
-    execute_process(
-      COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
-      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-      OUTPUT_VARIABLE _git_out
-      RESULT_VARIABLE _git_res
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      ERROR_QUIET
-    )
-    if(_git_res EQUAL 0 AND NOT "${_git_out}" STREQUAL "")
-      set(_ops_git_hash "${_git_out}")
-    endif()
-  endif()
-
-  set(_ops_pyversion "${_ops_today}-${_ops_git_hash}")
-  file(READ "${_pywrapper_file}" _pywrapper_content)
-  string(REGEX REPLACE
-    "(#define[ \t]+OPS_PYVERSION[ \t]+\")[^\"]*(\")"
-    "\\1${_ops_pyversion}\\2"
-    _pywrapper_updated
-    "${_pywrapper_content}"
+string(TIMESTAMP _ops_today "%Y.%m.%d")
+set(_ops_git_hash "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    OUTPUT_VARIABLE _git_out
+    RESULT_VARIABLE _git_res
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
   )
+  if(_git_res EQUAL 0 AND NOT "${_git_out}" STREQUAL "")
+    set(_ops_git_hash "${_git_out}")
+  endif()
+endif()
 
-  if(NOT "${_pywrapper_updated}" STREQUAL "${_pywrapper_content}")
-    file(WRITE "${_pywrapper_file}" "${_pywrapper_updated}")
-    message(STATUS "[OPS-VERSION] Updated OPS_PYVERSION to \"${_ops_pyversion}\" in SRC/interpreter/PythonWrapper.cpp")
+set(_ops_ver_base "unknown")
+if(EXISTS "${_globals_file}")
+  file(READ "${_globals_file}" _globals_content)
+  if(_globals_content MATCHES "#define[ \t]+OPS_VERSION[ \t]+\"([^\"]+)\"")
+    set(_ops_ver_raw "${CMAKE_MATCH_1}")
+    # Strip any previously appended "-YYYY.MM.DD-<hash/unknown>" suffix
+    string(REGEX REPLACE "-[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}-[A-Za-z0-9_]+$" "" _ops_ver_base "${_ops_ver_raw}")
   else()
-    message(STATUS "[OPS-VERSION] OPS_PYVERSION already \"${_ops_pyversion}\" (or pattern not matched)")
+    message(WARNING "[OPS-VERSION] Could not find OPS_VERSION macro in SRC/OPS_Globals.h")
+  endif()
+endif()
+
+set(_ops_new_version "${_ops_ver_base}-${_ops_today}-${_ops_git_hash}")
+
+# 1. Update OPS_VERSION in SRC/OPS_Globals.h
+if(EXISTS "${_globals_file}" AND NOT "${_ops_ver_base}" STREQUAL "unknown")
+  if(NOT DEFINED _globals_content)
+    file(READ "${_globals_file}" _globals_content)
+  endif()
+  string(REGEX REPLACE
+    "(#define[ \t]+OPS_VERSION[ \t]+\")[^\"]*(\")"
+    "\\1${_ops_new_version}\\2"
+    _globals_updated
+    "${_globals_content}"
+  )
+  if(NOT "${_globals_updated}" STREQUAL "${_globals_content}")
+    file(WRITE "${_globals_file}" "${_globals_updated}")
+    message(STATUS "[OPS-VERSION] Updated OPS_VERSION to \"${_ops_new_version}\" in SRC/OPS_Globals.h")
+  else()
+    message(STATUS "[OPS-VERSION] OPS_VERSION already \"${_ops_new_version}\" in SRC/OPS_Globals.h")
+  endif()
+endif()
+
+# 2. Update OPS_PYVERSION in SRC/interpreter/PythonWrapper.cpp to the same version string
+if(EXISTS "${_pywrapper_file}")
+  file(READ "${_pywrapper_file}" _pywrapper_content)
+  if(_pywrapper_content MATCHES "#define[ \t]+OPS_PYVERSION[ \t]+\"[^\"]*\"")
+    string(REGEX REPLACE
+      "(#define[ \t]+OPS_PYVERSION[ \t]+\")[^\"]*(\")"
+      "\\1${_ops_new_version}\\2"
+      _pywrapper_updated
+      "${_pywrapper_content}"
+    )
+    if(NOT "${_pywrapper_updated}" STREQUAL "${_pywrapper_content}")
+      file(WRITE "${_pywrapper_file}" "${_pywrapper_updated}")
+      message(STATUS "[OPS-VERSION] Updated OPS_PYVERSION to \"${_ops_new_version}\" in SRC/interpreter/PythonWrapper.cpp")
+    else()
+      message(STATUS "[OPS-VERSION] OPS_PYVERSION already \"${_ops_new_version}\" in SRC/interpreter/PythonWrapper.cpp")
+    endif()
+  else()
+    message(WARNING "[OPS-VERSION] Could not find OPS_PYVERSION macro in SRC/interpreter/PythonWrapper.cpp")
   endif()
 endif()
 
